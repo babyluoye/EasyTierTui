@@ -88,11 +88,12 @@ func (m *systemdManager) Install(profile config.Profile, binary string) error {
 	configDir := profile.ConfigDir(m.store.Root)
 	if err := os.MkdirAll(configDir, 0o755); err != nil { return err }
 	parts := make([]string, 0, len(serviceArgs(binary, profile)))
-	for _, arg := range serviceArgs(binary, profile) { parts = append(parts, shellQuote(arg)) }
+	for _, arg := range serviceArgs(binary, profile) {
+		parts = append(parts, systemdQuote(arg))
+	}
 	unit := strings.Join([]string{
 		"[Unit]", "Description=EasyTier instance " + profile.Name, "After=network-online.target", "Wants=network-online.target", "",
-		"[Service]", "Type=simple", "ExecStart=" + strings.Join(parts, " "), "WorkingDirectory=" + shellQuote(configDir), "Restart=on-failure", "RestartSec=3", "",
-		"[Install]", "WantedBy=default.target", "",
+		"[Service]", "Type=simple", "ExecStart=" + strings.Join(parts, " "), "WorkingDirectory=" + systemdEscapePath(configDir), "Restart=on-failure", "RestartSec=3", "",
 		"[Install]", "WantedBy=default.target", "",
 	}, "\n")
 	if err := os.WriteFile(m.unitPath(profile.ServiceName()), []byte(unit), 0o600); err != nil { return fmt.Errorf("write service unit: %w", err) }
@@ -105,14 +106,16 @@ func (m *systemdManager) Uninstall(name string) error {
 	return m.run("daemon-reload")
 }
 func (m *systemdManager) Start(profile config.Profile, binary string) error {
-	if _, err := os.Stat(m.unitPath(profile.ServiceName())); errors.Is(err, os.ErrNotExist) {
-		if err := m.Install(profile, binary); err != nil { return err }
+	if err := m.Install(profile, binary); err != nil {
+		return err
 	}
 	return m.run("start", profile.ServiceName())
 }
 func (m *systemdManager) Stop(name string) error { return m.run("stop", name) }
 func (m *systemdManager) Restart(profile config.Profile, binary string) error {
-	if _, err := os.Stat(m.unitPath(profile.ServiceName())); errors.Is(err, os.ErrNotExist) { if err := m.Install(profile, binary); err != nil { return err } }
+	if err := m.Install(profile, binary); err != nil {
+		return err
+	}
 	return m.run("restart", profile.ServiceName())
 }
 func (m *systemdManager) Enable(name string) error { return m.run("enable", name) }
@@ -134,8 +137,51 @@ func (m *systemdManager) Logs(name string, lines int) (string, error) {
 	return string(out), nil
 }
 
-func shellQuote(value string) string {
-	return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'"
+func systemdEscapePath(value string) string {
+	var escaped strings.Builder
+	for _, r := range value {
+		switch r {
+		case ' ':
+			escaped.WriteString("\\x20")
+		case '\t':
+			escaped.WriteString("\\x09")
+		case '\n':
+			escaped.WriteString("\\x0a")
+		case '\r':
+			escaped.WriteString("\\x0d")
+		case '\\':
+			escaped.WriteString("\\\\")
+		case '%':
+			escaped.WriteString("%%")
+		default:
+			escaped.WriteRune(r)
+		}
+	}
+	return escaped.String()
+}
+
+func systemdQuote(value string) string {
+	var escaped strings.Builder
+	escaped.Grow(len(value) + 2)
+	escaped.WriteByte('"')
+	for _, r := range value {
+		switch r {
+		case '\\':
+			escaped.WriteString("\\\\")
+		case '"':
+			escaped.WriteString("\\\"")
+		case '%':
+			escaped.WriteString("%%")
+		case '$':
+			escaped.WriteString("$$")
+		case '\n', '\r':
+			escaped.WriteByte(' ')
+		default:
+			escaped.WriteRune(r)
+		}
+	}
+	escaped.WriteByte('"')
+	return escaped.String()
 }
 
 type processDefinition struct { Profile config.Profile; Binary string }
