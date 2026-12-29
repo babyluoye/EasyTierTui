@@ -53,6 +53,20 @@ Linux 用户可以一键安装到 `~/.local/bin/ett`：
 EASYTIER_TUI_INSTALL_DIR=/usr/local/bin ./install.sh
 ```
 
+也可以不克隆项目，直接从 GitHub 获取最新 Release 并安装：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/babyluoye/EasyTierTui/main/install-latest.sh | bash
+```
+
+脚本支持 Linux/macOS 的 amd64 和 arm64，默认安装到 `~/.local/bin/ett`；安装目录可通过 `ETT_INSTALL_DIR` 覆盖：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/babyluoye/EasyTierTui/main/install-latest.sh | ETT_INSTALL_DIR="$HOME/bin" bash
+```
+
+运行前需要 `curl`、Python 3 和 `tar`。如果 `~/.local/bin` 尚未加入 PATH，安装后按脚本提示添加即可。
+
 ## GitHub Release 自动构建
 
 创建并发布 GitHub Release 后，GitHub Actions 会为 Linux、Windows 和 macOS 的 amd64/arm64 构建 `ett`，并将压缩包上传到该 Release。工作流位于 `.github/workflows/release.yml`。
