@@ -193,10 +193,10 @@ func profileEditor(profile config.Profile, editing bool, save func(config.Profil
 	return layout
 }
 
-// newEditorProfileName uses nanosecond-resolution UTC IDs, monotonic within
-// this process even when the wall clock repeats or moves backwards.
 var editorNameNanos atomic.Int64
 
+// newEditorProfileName uses nanosecond-resolution UTC IDs, monotonic within
+// this process even when the wall clock repeats or moves backwards.
 func newEditorProfileName() string {
 	for {
 		previous := editorNameNanos.Load()
@@ -214,6 +214,7 @@ func newEditorProfileName() string {
 // shared field colors (which otherwise restore tview's inverse/dark checkbox).
 type profileEditorCheckbox struct{ *tview.Checkbox }
 
+// SetFormAttributes preserves the light focus style after shared form colors.
 func (c *profileEditorCheckbox) SetFormAttributes(labelWidth int, labelColor, bgColor, fieldTextColor, fieldBgColor tcell.Color) tview.FormItem {
 	c.Checkbox.SetFormAttributes(labelWidth, labelColor, bgColor, fieldTextColor, fieldBgColor)
 	c.SetActivatedStyle(lightSelectedStyle())

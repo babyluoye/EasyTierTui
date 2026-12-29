@@ -623,6 +623,80 @@ func TestProfileEditorDHCPToggleAndPersistence(t *testing.T) {
 	}
 }
 
+func TestProfileEditorSmallScreenNavigationWithDynamicFields(t *testing.T) {
+	for _, editing := range []bool{false, true} {
+		for _, expanded := range []bool{false, true} {
+			for _, dhcp := range []bool{false, true} {
+				t.Run(fmt.Sprintf("editing=%v/advanced=%v/dhcp=%v", editing, expanded, dhcp), func(t *testing.T) {
+					primitive := profileEditor(config.Profile{Name: "valid", DHCP: dhcp}, editing, nil, nil)
+					layout, form, _ := editorTestParts(t, primitive)
+					app := tview.NewApplication().SetRoot(primitive, true)
+					if expanded {
+						// Reach and activate the toggle entirely by keyboard.
+						editorTestKey(app, tcell.KeyBacktab)
+						editorTestKey(app, tcell.KeyEnter)
+					}
+					var expected []tview.Primitive
+					for i := 0; i < form.GetFormItemCount(); i++ {
+						if (dhcp && i == 3) || (editing && i == 6) {
+							continue
+						}
+						expected = append(expected, form.GetFormItem(i))
+					}
+					for i := 0; i < form.GetButtonCount(); i++ {
+						expected = append(expected, form.GetButton(i))
+					}
+					screen := editorTestScreen(t, 32, 12)
+					layout.SetRect(0, 0, 32, 12)
+					form.focusAt(0)
+					check := func(index int) {
+						t.Helper()
+						layout.Draw(screen)
+						if app.GetFocus() != expected[index] {
+							t.Fatalf("focus %d = %T %p; want %T %p", index, app.GetFocus(), app.GetFocus(), expected[index], expected[index])
+						}
+						_, y, _, h := app.GetFocus().GetRect()
+						_, top, _, height := form.GetInnerRect()
+						if y < top || y+h > top+height {
+							t.Fatalf("focused control %d outside viewport: y=%d height=%d top=%d viewport=%d", index, y, h, top, height)
+						}
+					}
+					wheel := func(action tview.MouseAction) {
+						t.Helper()
+						x, y, _, _ := form.GetInnerRect()
+						consumed, _ := layout.MouseHandler()(action, tcell.NewEventMouse(x, y, tcell.ButtonNone, tcell.ModNone), func(p tview.Primitive) { app.SetFocus(p) })
+						if !consumed {
+							t.Fatal("wheel not consumed")
+						}
+					}
+					for i := range expected {
+						check(i)
+						if i < len(expected)-1 {
+							wheel(tview.MouseScrollDown)
+						}
+					}
+					wheel(tview.MouseScrollDown)
+					check(len(expected) - 1) // No wrapping at the bottom.
+					for i := len(expected) - 2; i >= 0; i-- {
+						wheel(tview.MouseScrollUp)
+						check(i)
+					}
+					wheel(tview.MouseScrollUp)
+					check(0) // No wrapping at the top.
+					for i := 1; i <= len(expected); i++ {
+						editorTestKey(app, tcell.KeyTab)
+						check(i % len(expected))
+					}
+					for i := len(expected) - 1; i >= 0; i-- {
+						editorTestKey(app, tcell.KeyBacktab)
+						check(i)
+					}
+				})
+			}
+		}
+	}
+}
+
 func TestProfileEditorMissingCallbacks(t *testing.T) {
 	primitive := profileEditor(config.Profile{Name: "valid"}, false, nil, nil)
 	_, _, errorText := editorTestParts(t, primitive)
