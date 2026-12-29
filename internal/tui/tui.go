@@ -102,15 +102,15 @@ func (u *ui) poll() {
 
 func (u *ui) build() {
 	u.header = tview.NewTextView().SetDynamicColors(true)
-	u.header.SetBackgroundColor(tcell.ColorDarkSlateGray)
+	u.header.SetBackgroundColor(themeSurface)
 	u.footer = tview.NewTextView().SetDynamicColors(true)
-	u.profilesList = tview.NewList().ShowSecondaryText(false).SetHighlightFullLine(true)
+	u.profilesList = lightList().ShowSecondaryText(false).SetHighlightFullLine(true)
 	u.profilesList.SetBorder(true).SetTitle(" 配置 ↑↓ / Enter ")
 	u.profilesList.SetChangedFunc(func(index int, _ string, _ string, _ rune) { u.showDetailsAt(index) })
 	u.profilesList.SetSelectedFunc(func(int, string, string, rune) { u.app.SetFocus(u.actions) })
 	u.details = tview.NewTextView().SetDynamicColors(true).SetScrollable(true).SetWrap(true)
 	u.details.SetBorder(true).SetTitle(" 配置与服务详情 ")
-	u.actions = tview.NewList().ShowSecondaryText(false).SetHighlightFullLine(true)
+	u.actions = lightList().ShowSecondaryText(false).SetHighlightFullLine(true)
 	u.actions.SetBorder(true).SetTitle(" 操作 ↑↓ / Enter ")
 	wheelNavigation(u.profilesList)
 	wheelNavigation(u.actions)
@@ -133,7 +133,7 @@ func (u *ui) build() {
 		{"更新 (u)", u.download}, {"刷新 (F5)", func() { u.refresh(true) }},
 		{"帮助 (?)", u.help}, {"退出 (q)", u.quit},
 	} {
-		button := tview.NewButton(item.label).SetSelectedFunc(item.fn)
+		button := lightButton(item.label).SetSelectedFunc(item.fn)
 		u.toolbar.AddItem(button, 0, 1, false)
 		u.focus = append(u.focus, button)
 	}
@@ -285,8 +285,14 @@ func (u *ui) showDetailsAt(index int) {
 	if state.status.Enabled {
 		auto = "开启"
 	}
-	text := fmt.Sprintf("[::b]%s[::-]\n状态: %s\n开机自启: %s\n服务: %s\n\n网络: %s\n密码: %s\nIPv4: %s\n主机名: %s\n实例名称: %s\n虚拟网卡: %s   MTU: %s\n监听: %s\nPeers: %s\n额外参数: %s\n\n工作目录: %s\n日志: %s\n\n编辑已安装配置后，请安装/更新服务，再手动重启。",
-		escape(p.Name), escape(status), auto, escape(p.ServiceName()), escape(p.NetworkName), secret(p.NetworkSecret), escape(p.IPv4), escape(p.Hostname), escape(p.InstanceName), escape(p.DevName), escape(p.MTU), escape(strings.Join(p.Listeners, ", ")), escape(strings.Join(p.Peers, ", ")), escape(formatArgs(p.ExtraArgs)), escape(p.ConfigDir(u.controller.Store.Root)), escape(u.logLocation(p)))
+	dhcp := "关闭"
+	ipv4 := empty(p.IPv4, "未设置（仅转发）")
+	if p.DHCP {
+		dhcp = "开启（自动获取 IPv4）"
+		ipv4 = "自动获取，实际地址请查看服务日志"
+	}
+	text := fmt.Sprintf("[::b]%s[::-]\n状态: %s\n开机自启: %s\n服务: %s\n\n网络名称: %s\n网络密码: %s\nDHCP: %s\nIPv4: %s\n主机名称: %s\n主节点: %s\n\n实例名称: %s\n虚拟网卡: %s   MTU: %s\n监听地址: %s\n额外参数: %s\n\n工作目录: %s\n日志: %s\n\n编辑已安装配置后，请安装/更新服务，再手动重启。",
+		escape(p.Name), escape(status), auto, escape(p.ServiceName()), escape(p.NetworkName), secret(p.NetworkSecret), dhcp, escape(ipv4), escape(p.Hostname), escape(strings.Join(p.Peers, ", ")), escape(p.InstanceName), escape(p.DevName), escape(p.MTU), escape(strings.Join(p.Listeners, ", ")), escape(formatArgs(p.ExtraArgs)), escape(p.ConfigDir(u.controller.Store.Root)), escape(u.logLocation(p)))
 	u.details.SetText(text)
 }
 
@@ -298,11 +304,11 @@ func (u *ui) logLocation(p config.Profile) string {
 }
 
 func (u *ui) message(text string, failed bool) {
-	color := "white"
+	color := themeText
 	if failed {
-		color = "red"
+		color = themeError
 	}
-	u.footer.SetText(fmt.Sprintf("[%s]%s[-]\n[gray]Tab/Shift+Tab 切换 · Enter 确认 · Esc 返回 · 鼠标点击/滚轮 · ? 帮助[-]", color, escape(text)))
+	u.footer.SetText(fmt.Sprintf("[%s]%s[-]\n[%s]Tab/Shift+Tab 切换 · Enter 确认 · Esc 返回 · 鼠标点击/滚轮 · ? 帮助[-]", color.String(), escape(text), themeMuted.String()))
 }
 
 // background serializes slow service/network operations without blocking input.
@@ -479,7 +485,7 @@ func (u *ui) closeOverlay() {
 	u.app.SetFocus(u.profilesList)
 }
 func (u *ui) confirm(text string, yes func()) {
-	modal := tview.NewModal().SetText(text).AddButtons([]string{"取消", "确认"})
+	modal := lightModal().SetText(text).AddButtons([]string{"取消", "确认"})
 	modal.SetDoneFunc(func(index int, _ string) {
 		u.closeOverlay()
 		if index == 1 {
@@ -539,7 +545,7 @@ func (u *ui) logs(p config.Profile) {
 			}
 		})
 	}
-	buttons := tview.NewForm().AddButton("刷新 (Ctrl+R)", load).AddButton("关闭 (Esc)", u.closeOverlay)
+	buttons := lightForm().AddButton("刷新 (Ctrl+R)", load).AddButton("关闭 (Esc)", u.closeOverlay)
 	buttons.SetButtonsAlign(tview.AlignCenter)
 	layout := tview.NewFlex().SetDirection(tview.FlexRow).AddItem(view, 0, 1, true).AddItem(buttons, 3, 0, false)
 	layout.SetInputCapture(func(event *tcell.EventKey) *tcell.EventKey {
@@ -577,7 +583,9 @@ u / F5           下载更新 EasyTier / 刷新状态
 Esc              关闭弹窗或返回配置列表
 q / Ctrl+C       退出界面，不停止运行中的服务
 
-表单：Tab/Shift+Tab 切换字段，Ctrl+S 保存，Esc 取消。
+表单：网络名称、网络密码、DHCP、IPv4、主机名称、主节点。
+开启 DHCP 后自动获取 IPv4；关闭后可手动填写地址。
+其他参数和配置名称在“高级设置”；Ctrl+S 保存，Esc 取消。
 日志：Ctrl+R 刷新，Home/End 跳至开头/结尾。
 复制会清空名称、IP、网卡、实例名和监听，请重新设置避免冲突。
 开机自启仅 systemd 后端支持，直接进程后端会返回明确错误。
@@ -585,7 +593,7 @@ q / Ctrl+C       退出界面，不停止运行中的服务
 鼠标需终端支持；全部功能也可只用键盘完成。`
 	view := tview.NewTextView().SetText(text).SetScrollable(true)
 	view.SetBorder(true).SetTitle(" 帮助 · Esc 关闭 ")
-	button := tview.NewButton("关闭 (Esc)").SetSelectedFunc(u.closeOverlay)
+	button := lightButton("关闭 (Esc)").SetSelectedFunc(u.closeOverlay)
 	layout := tview.NewFlex().SetDirection(tview.FlexRow).AddItem(view, 0, 1, true).AddItem(button, 1, 0, false)
 	layout.SetInputCapture(func(event *tcell.EventKey) *tcell.EventKey {
 		switch event.Key() {

@@ -5,6 +5,8 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"time"
 	"unicode"
 
 	"github.com/easytier/easytier-tui/internal/config"
@@ -16,68 +18,115 @@ import (
 // A successful save callback may navigate away; a failed save leaves the draft
 // intact. In particular, saving never implicitly invokes cancel.
 func profileEditor(profile config.Profile, editing bool, save func(config.Profile) error, cancel func()) tview.Primitive {
-	form := &profileEditorForm{Form: tview.NewForm(), editing: editing}
+	form := &profileEditorForm{Form: lightForm(), editing: editing}
 	form.SetItemPadding(0).SetButtonsAlign(tview.AlignLeft)
 	form.SetBorder(true).SetBorderPadding(0, 0, 1, 1)
 	if editing {
 		form.SetTitle(" 编辑配置（名称只读） ")
 	} else {
 		form.SetTitle(" 新建配置 ")
+		if profile.Name == "" {
+			profile.Name = newEditorProfileName()
+		}
 	}
 
-	// Width zero lets tview size and horizontally scroll each field. Do not
-	// truncate strings by byte length: passwords, names and arguments may be
-	// Unicode, and the complete original value must remain editable.
-	values := []struct{ label, text string }{
-		{"配置名称", profile.Name},
-		{"网络名称", profile.NetworkName},
-		{"网络密码", profile.NetworkSecret},
-		{"IPv4", profile.IPv4},
-		{"主机名称", profile.Hostname},
-		{"实例名称", profile.InstanceName},
-		{"虚拟网卡", profile.DevName},
-		{"MTU", profile.MTU},
-		{"监听地址", strings.Join(profile.Listeners, ", ")},
-		{"对等节点", strings.Join(profile.Peers, ", ")},
-		{"附加参数", formatArgs(profile.ExtraArgs)},
+	// Keep all widgets alive while advanced settings are hidden. Saving reads
+	// these widgets, not just the items currently attached to the form.
+	input := func(label, text string) *tview.InputField {
+		return tview.NewInputField().SetLabel(label).SetText(text).SetFieldWidth(0)
 	}
-	fields := make([]*tview.InputField, len(values))
-	for i, value := range values {
-		field := tview.NewInputField().SetLabel(value.label).SetText(value.text).SetFieldWidth(0)
-		fields[i] = field
-		form.AddFormItem(field)
+	network := input("网络名称", profile.NetworkName)
+	secret := input("网络密码", profile.NetworkSecret).SetMaskCharacter('*')
+	dhcp := &profileEditorCheckbox{tview.NewCheckbox().SetLabel("DHCP").SetChecked(profile.DHCP)}
+	ipv4 := input("IPv4", profile.IPv4)
+	ipv4.SetDisabled(profile.DHCP)
+	hostname := input("主机名称", profile.Hostname)
+	peers := input("主节点", strings.Join(profile.Peers, ", "))
+	basic := []tview.FormItem{network, secret, dhcp, ipv4, hostname, peers}
+	name := input("配置名称", profile.Name)
+	name.SetDisabled(editing)
+	instance := input("实例名称", profile.InstanceName)
+	device := input("虚拟网卡", profile.DevName)
+	mtu := input("MTU", profile.MTU)
+	listeners := input("监听地址", strings.Join(profile.Listeners, ", "))
+	args := input("附加参数", formatArgs(profile.ExtraArgs))
+	advanced := []tview.FormItem{name, instance, device, mtu, listeners, args}
+	for _, item := range basic {
+		form.AddFormItem(item)
 	}
-	fields[0].SetDisabled(editing)
-	fields[2].SetMaskCharacter('*')
+
+	metadata := tview.NewTextView().SetDynamicColors(true).SetWrap(true).SetTextColor(themeMuted)
+	nameHint := "可修改"
 	if editing {
-		form.SetFocus(1)
+		nameHint = "只读"
 	}
+	updateMetadata := func() {
+		metadata.SetText(tview.Escape("配置名称：" + name.GetText() + "（高级设置中" + nameHint + "）"))
+	}
+	name.SetChangedFunc(func(string) { updateMetadata() })
+	updateMetadata()
+
+	setAdvanced := func(expanded bool) {
+		if form.expanded == expanded {
+			return
+		}
+		// Blur before detaching so hidden widgets cannot retain focus.
+		for _, item := range advanced {
+			item.Blur()
+		}
+		if expanded {
+			for _, item := range advanced {
+				form.AddFormItem(item)
+			}
+			form.GetButton(2).SetLabel("收起高级设置")
+		} else {
+			for form.GetFormItemCount() > len(basic) {
+				form.RemoveFormItem(len(basic))
+			}
+			form.GetButton(2).SetLabel("高级设置")
+		}
+		form.expanded = expanded
+		// Keep the toggle focused after either mouse or keyboard activation.
+		form.focusAt(form.GetFormItemCount() + 2)
+	}
+	dhcp.SetChangedFunc(func(checked bool) {
+		// SetDisabled normally invokes the form's finished callback, even if
+		// IPv4 isn't focused. Suppress that spurious navigation, then rebind.
+		ipv4.SetFinishedFunc(nil)
+		ipv4.SetDisabled(checked)
+		form.focusAt(2)
+	})
 
 	errorText := tview.NewTextView().SetDynamicColors(true).SetWrap(true).SetWordWrap(true)
-	errorText.SetTextColor(tcell.ColorRed)
+	errorText.SetTextColor(themeError)
 	showError := func(err error) {
-		// Errors can contain user-controlled text (including tview color and
-		// region markup). Never interpret that text as formatting instructions.
 		errorText.SetText(tview.Escape("保存失败：" + err.Error())).ScrollToBeginning()
+		if fieldErr, ok := err.(*editorFieldError); ok {
+			if fieldErr.index >= len(basic) {
+				setAdvanced(true)
+			}
+			form.focusAt(fieldErr.index)
+		}
 	}
 	doSave := func() {
 		candidate := profile // Preserve timestamps and any non-editable metadata.
 		if !editing {
-			candidate.Name = fields[0].GetText()
+			candidate.Name = name.GetText()
 		}
-		candidate.NetworkName = fields[1].GetText()
-		candidate.NetworkSecret = fields[2].GetText() // Spaces are significant.
-		candidate.IPv4 = strings.TrimSpace(fields[3].GetText())
-		candidate.Hostname = fields[4].GetText()
-		candidate.InstanceName = fields[5].GetText()
-		candidate.DevName = fields[6].GetText()
-		candidate.MTU = strings.TrimSpace(fields[7].GetText())
-		candidate.Listeners = splitEditorEndpoints(fields[8].GetText())
-		candidate.Peers = splitEditorEndpoints(fields[9].GetText())
+		candidate.NetworkName = network.GetText()
+		candidate.NetworkSecret = secret.GetText() // Spaces are significant.
+		candidate.DHCP = dhcp.IsChecked()
+		candidate.IPv4 = strings.TrimSpace(ipv4.GetText())
+		candidate.Hostname = hostname.GetText()
+		candidate.Peers = splitEditorEndpoints(peers.GetText())
+		candidate.InstanceName = instance.GetText()
+		candidate.DevName = device.GetText()
+		candidate.MTU = strings.TrimSpace(mtu.GetText())
+		candidate.Listeners = splitEditorEndpoints(listeners.GetText())
 		var err error
-		candidate.ExtraArgs, err = parseArgs(fields[10].GetText())
+		candidate.ExtraArgs, err = parseArgs(args.GetText())
 		if err != nil {
-			showError(fmt.Errorf("附加参数：%w", err))
+			showError(&editorFieldError{11, fmt.Errorf("附加参数：%w", err)})
 			return
 		}
 		if err := validateEditorProfile(candidate); err != nil {
@@ -98,7 +147,8 @@ func profileEditor(profile config.Profile, editing bool, save func(config.Profil
 			cancel()
 		}
 	}
-	form.AddButton("保存", doSave).AddButton("取消", doCancel)
+	form.AddButton("保存", doSave).AddButton("取消", doCancel).
+		AddButton("高级设置", func() { setAdvanced(!form.expanded) })
 	form.SetCancelFunc(doCancel)
 
 	capture := func(event *tcell.EventKey) *tcell.EventKey {
@@ -112,38 +162,93 @@ func profileEditor(profile config.Profile, editing bool, save func(config.Profil
 		}
 		return event // Keep native Tab, Shift+Tab, Enter and text editing.
 	}
-	// tview dispatches keys directly to the focused child, not necessarily the
-	// layout/form. Capture at every input and button, especially Escape, which
-	// otherwise may be consumed by the focused widget before reaching the form.
-	for _, field := range fields {
-		field.SetInputCapture(capture)
+	// Child dispatch bypasses captures on the parent. Include hidden widgets
+	// now, so reopening advanced settings never drops keyboard shortcuts.
+	for _, item := range append(basic, advanced...) {
+		switch field := item.(type) {
+		case *tview.InputField:
+			field.SetInputCapture(capture)
+		case *profileEditorCheckbox:
+			field.SetInputCapture(capture)
+		}
 	}
 	for i := 0; i < form.GetButtonCount(); i++ {
 		form.GetButton(i).SetInputCapture(capture)
 	}
 	form.SetInputCapture(capture)
 
-	help := tview.NewTextView().SetWrap(true)
-	help.SetText("Ctrl+S 保存 · Esc 取消 · Tab/Shift+Tab 切换 · 滚轮滚动\n监听/节点用逗号分隔；参数支持单双引号和反斜杠，不执行 shell。")
+	help := tview.NewTextView().SetWrap(true).SetTextColor(themeMuted)
+	help.SetText("Ctrl+S 保存 · Esc 取消 · Tab/Shift+Tab 切换 · 滚轮滚动\n主节点接受逗号分隔的 tcp://... 地址；DHCP 忽略手动 IPv4。高级参数支持引号和反斜杠，不执行 shell。")
 	layout := tview.NewFlex().SetDirection(tview.FlexRow)
 	if editing {
-		info := tview.NewTextView().SetWrap(true)
+		info := tview.NewTextView().SetWrap(true).SetTextColor(themeMuted)
 		info.SetText("已安装服务：保存后需更新服务定义并重启，修改才会生效；不会自动重启。")
 		layout.AddItem(info, 2, 0, false)
 	}
-	layout.AddItem(form, 0, 1, true).
+	layout.AddItem(metadata, 1, 0, false).
+		AddItem(form, 0, 1, true).
 		AddItem(errorText, 2, 0, false).
 		AddItem(help, 2, 0, false)
 	layout.SetInputCapture(capture)
 	return layout
 }
 
+// newEditorProfileName uses nanosecond-resolution UTC IDs, monotonic within
+// this process even when the wall clock repeats or moves backwards.
+var editorNameNanos atomic.Int64
+
+func newEditorProfileName() string {
+	for {
+		previous := editorNameNanos.Load()
+		next := time.Now().UTC().UnixNano()
+		if next <= previous {
+			next = previous + 1
+		}
+		if editorNameNanos.CompareAndSwap(previous, next) {
+			return "profile-" + time.Unix(0, next).UTC().Format("20060102T150405.000000000Z")
+		}
+	}
+}
+
+// profileEditorCheckbox reapplies the light focus style after Form.Draw sets
+// shared field colors (which otherwise restore tview's inverse/dark checkbox).
+type profileEditorCheckbox struct{ *tview.Checkbox }
+
+func (c *profileEditorCheckbox) SetFormAttributes(labelWidth int, labelColor, bgColor, fieldTextColor, fieldBgColor tcell.Color) tview.FormItem {
+	c.Checkbox.SetFormAttributes(labelWidth, labelColor, bgColor, fieldTextColor, fieldBgColor)
+	c.SetActivatedStyle(lightSelectedStyle())
+	return c
+}
+
 // profileEditorForm keeps tview's native focus-following vertical scrolling and
-// additionally makes the wheel usable on small terminals. Wheel movement moves
-// focus one field/button, without wrapping or selecting the read-only name.
+// adds bounded wheel navigation, skipping disabled fields in either direction.
+// The saved delegate lets dynamic sections resynchronize application focus.
 type profileEditorForm struct {
 	*tview.Form
-	editing bool
+	editing  bool
+	expanded bool
+	delegate func(tview.Primitive)
+}
+
+// Focus remembers the application's focus delegate for dynamic form changes.
+func (f *profileEditorForm) Focus(delegate func(tview.Primitive)) {
+	f.delegate = delegate
+	f.Form.Focus(delegate)
+}
+
+func (f *profileEditorForm) focusAt(index int) {
+	f.Form.SetFocus(index)
+	if f.delegate != nil {
+		f.Focus(f.delegate)
+	}
+}
+
+func (f *profileEditorForm) disabled(index int) bool {
+	if index >= f.GetFormItemCount() {
+		return false // Collapsed advanced indices now refer to buttons.
+	}
+	return (index == 3 && f.GetFormItem(2).(*profileEditorCheckbox).IsChecked()) ||
+		(index == 6 && f.editing)
 }
 
 // MouseHandler adds bounded wheel navigation while preserving native clicks.
@@ -156,26 +261,17 @@ func (f *profileEditorForm) MouseHandler() func(tview.MouseAction, *tcell.EventM
 			if button >= 0 {
 				index = f.GetFormItemCount() + button
 			}
-			first := 0
-			if f.editing {
-				first = 1
-			}
-			if index < first {
-				index = first
-			} else if action == tview.MouseScrollUp {
-				index--
-			} else {
-				index++
+			step := 1
+			if action == tview.MouseScrollUp {
+				step = -1
 			}
 			last := f.GetFormItemCount() + f.GetButtonCount() - 1
-			if index < first {
-				index = first
+			next := max(0, min(last, index+step))
+			for next > 0 && next < last && f.disabled(next) {
+				next += step
 			}
-			if index > last {
-				index = last
-			}
-			f.SetFocus(index)
-			f.Focus(setFocus)
+			f.delegate = setFocus
+			f.focusAt(next)
 			return true, nil
 		}
 		return native(action, event, setFocus)
@@ -194,40 +290,57 @@ func splitEditorEndpoints(text string) []string {
 	return endpoints
 }
 
+type editorFieldError struct {
+	index int
+	err   error
+}
+
+func (e *editorFieldError) Error() string { return e.err.Error() }
+func (e *editorFieldError) Unwrap() error { return e.err }
+
 func validateEditorProfile(profile config.Profile) error {
-	if err := config.Validate(profile); err != nil {
-		return fmt.Errorf("配置无效：%w", err)
+	if err := config.Validate(config.Profile{Name: profile.Name}); err != nil {
+		return &editorFieldError{6, fmt.Errorf("配置无效：%w", err)}
 	}
-	for _, field := range []struct{ label, value string }{
-		{"网络名称", profile.NetworkName}, {"网络密码", profile.NetworkSecret},
-		{"IPv4", profile.IPv4}, {"主机名称", profile.Hostname},
-		{"实例名称", profile.InstanceName}, {"虚拟网卡", profile.DevName}, {"MTU", profile.MTU},
+	for _, field := range []struct {
+		index        int
+		label, value string
+	}{
+		{0, "网络名称", profile.NetworkName}, {1, "网络密码", profile.NetworkSecret},
+		{3, "IPv4", profile.IPv4}, {4, "主机名称", profile.Hostname},
+		{7, "实例名称", profile.InstanceName}, {8, "虚拟网卡", profile.DevName}, {9, "MTU", profile.MTU},
 	} {
 		if strings.ContainsFunc(field.value, unicode.IsControl) {
-			return fmt.Errorf("%s不能包含换行或控制字符", field.label)
+			return &editorFieldError{field.index, fmt.Errorf("%s不能包含换行或控制字符", field.label)}
 		}
 	}
-	for _, values := range [][]string{profile.Listeners, profile.Peers, profile.ExtraArgs} {
-		for _, value := range values {
+	for _, field := range []struct {
+		index  int
+		label  string
+		values []string
+	}{
+		{10, "监听地址", profile.Listeners}, {5, "主节点", profile.Peers}, {11, "附加参数", profile.ExtraArgs},
+	} {
+		for _, value := range field.values {
 			if strings.ContainsFunc(value, unicode.IsControl) {
-				return fmt.Errorf("监听地址、对等节点和附加参数不能包含控制字符")
+				return &editorFieldError{field.index, fmt.Errorf("%s不能包含控制字符", field.label)}
 			}
 		}
 	}
-	if profile.IPv4 != "" {
+	if !profile.DHCP && profile.IPv4 != "" {
 		addr, err := netip.ParseAddr(profile.IPv4)
 		valid := err == nil && addr.Is4()
 		if prefix, err := netip.ParsePrefix(profile.IPv4); err == nil {
 			valid = prefix.Addr().Is4()
 		}
 		if !valid {
-			return fmt.Errorf("IPv4 必须是有效的 IPv4 地址或 CIDR（如 10.0.0.1/24）")
+			return &editorFieldError{3, fmt.Errorf("IPv4 必须是有效的 IPv4 地址或 CIDR（如 10.0.0.1/24）")}
 		}
 	}
 	if profile.MTU != "" {
 		mtu, err := strconv.Atoi(profile.MTU)
 		if err != nil || mtu < 1 || mtu > 65535 {
-			return fmt.Errorf("MTU 必须是 1–65535 之间的整数，或留空使用默认值")
+			return &editorFieldError{9, fmt.Errorf("MTU 必须是 1–65535 之间的整数，或留空使用默认值")}
 		}
 	}
 	return nil

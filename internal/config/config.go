@@ -21,6 +21,7 @@ type Profile struct {
 	NetworkName   string   `json:"network_name,omitempty"`
 	NetworkSecret string   `json:"network_secret,omitempty"`
 	IPv4          string   `json:"ipv4,omitempty"`
+	DHCP          bool     `json:"dhcp,omitempty"`
 	Hostname      string   `json:"hostname,omitempty"`
 	InstanceName  string   `json:"instance_name,omitempty"`
 	DevName       string   `json:"dev_name,omitempty"`
@@ -135,7 +136,7 @@ func (s *Store) Upsert(profile Profile) error {
 		if other.Name == profile.Name {
 			continue
 		}
-		if profile.IPv4 != "" && profile.IPv4 == other.IPv4 {
+		if !profile.DHCP && !other.DHCP && profile.IPv4 != "" && profile.IPv4 == other.IPv4 {
 			return fmt.Errorf("IPv4 %q is already used by profile %q", profile.IPv4, other.Name)
 		}
 		if profile.DevName != "" && profile.DevName == other.DevName {
