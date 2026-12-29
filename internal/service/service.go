@@ -1,9 +1,11 @@
 package service
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -368,13 +370,39 @@ func (m *processManager) Status(name string) (Status, error) {
 	return status, nil
 }
 func (m *processManager) Logs(name string, lines int) (string, error) {
-	data, err := os.ReadFile(m.logPath(name))
+	if lines <= 0 {
+		return "", nil
+	}
+	file, err := os.Open(m.logPath(name))
 	if err != nil {
 		return "", err
 	}
-	rows := strings.Split(string(data), "\n")
-	if len(rows) > lines+1 {
-		rows = rows[len(rows)-lines-1:]
+	defer file.Close()
+	end, err := file.Seek(0, io.SeekEnd)
+	if err != nil {
+		return "", err
+	}
+	const chunkSize = 4096
+	var data []byte
+	position := end
+	for position > 0 {
+		size := int64(chunkSize)
+		if position < size {
+			size = position
+		}
+		position -= size
+		chunk := make([]byte, size)
+		if _, err := file.ReadAt(chunk, position); err != nil && err != io.EOF {
+			return "", err
+		}
+		data = append(chunk, data...)
+		if bytes.Count(data, []byte{'\n'}) > lines {
+			break
+		}
+	}
+	rows := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
+	if len(rows) > lines {
+		rows = rows[len(rows)-lines:]
 	}
 	return strings.Join(rows, "\n"), nil
 }

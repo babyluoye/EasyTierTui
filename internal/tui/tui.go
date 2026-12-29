@@ -26,6 +26,8 @@ type ui struct {
 	pages                   *tview.Pages
 	header, details, footer *tview.TextView
 	profilesList, actions   *tview.List
+	detailPane              *tview.Flex
+	detailContent           tview.Primitive
 	toolbar                 *tview.Flex
 	profiles                []config.Profile
 	states                  map[string]instanceState
@@ -105,9 +107,9 @@ func (u *ui) build() {
 	u.header.SetBackgroundColor(themeSurface)
 	u.footer = tview.NewTextView().SetDynamicColors(true)
 	u.profilesList = lightList().ShowSecondaryText(false).SetHighlightFullLine(true)
-	u.profilesList.SetBorder(true).SetTitle(" 配置 ↑↓ / Enter ")
+	u.profilesList.SetBorder(true).SetTitle(" 配置 ↑↓ / Enter 启动 ")
 	u.profilesList.SetChangedFunc(func(index int, _ string, _ string, _ rune) { u.showDetailsAt(index) })
-	u.profilesList.SetSelectedFunc(func(int, string, string, rune) { u.app.SetFocus(u.actions) })
+	u.profilesList.SetSelectedFunc(func(int, string, string, rune) { u.action("start") })
 	u.details = tview.NewTextView().SetDynamicColors(true).SetScrollable(true).SetWrap(true)
 	u.details.SetBorder(true).SetTitle(" 配置与服务详情 ")
 	u.actions = lightList().ShowSecondaryText(false).SetHighlightFullLine(true)
@@ -137,9 +139,11 @@ func (u *ui) build() {
 		u.toolbar.AddItem(button, 0, 1, false)
 		u.focus = append(u.focus, button)
 	}
-	right := tview.NewFlex().SetDirection(tview.FlexRow).AddItem(u.details, 0, 1, false).AddItem(u.actions, 9, 0, false)
+	u.detailPane = tview.NewFlex().SetDirection(tview.FlexRow).AddItem(u.details, 0, 1, false)
+	u.detailContent = u.details
+	right := tview.NewFlex().SetDirection(tview.FlexRow).AddItem(u.detailPane, 0, 1, false).AddItem(u.actions, 9, 0, false)
 	body := tview.NewFlex().AddItem(u.profilesList, 25, 0, true).AddItem(right, 0, 1, false)
-	root := tview.NewFlex().SetDirection(tview.FlexRow).AddItem(u.header, 2, 0, false).AddItem(u.toolbar, 1, 0, false).AddItem(body, 0, 1, true).AddItem(u.footer, 2, 0, false)
+	root := tview.NewFlex().SetDirection(tview.FlexRow).AddItem(u.toolbar, 1, 0, false).AddItem(body, 0, 1, true).AddItem(u.footer, 2, 0, false)
 	u.pages.AddPage("main", root, true, true)
 	u.app.SetInputCapture(u.input)
 	u.app.SetMouseCapture(func(event *tcell.EventMouse, action tview.MouseAction) (*tcell.EventMouse, tview.MouseAction) {
@@ -186,6 +190,10 @@ func (u *ui) input(event *tcell.EventKey) *tcell.EventKey {
 		u.refresh(true)
 		return nil
 	case tcell.KeyEscape:
+		if u.detailContent != nil && u.detailContent != u.details {
+			u.restoreDetails()
+			return nil
+		}
 		u.app.SetFocus(u.profilesList)
 		return nil
 	}
@@ -451,7 +459,7 @@ func (u *ui) edit(profile config.Profile, editing bool) {
 		u.message("配置已保存 · "+p.Name+"（已安装服务需更新定义并手动重启）", false)
 		return nil
 	}, u.closeOverlay)
-	u.showOverlay("editor", editor)
+	u.showDetailContent(editor)
 }
 
 // modalLayer prevents unhandled mouse events (including clicks outside a
@@ -477,10 +485,28 @@ func (u *ui) showOverlay(name string, primitive tview.Primitive) {
 	u.pages.AddPage(name, layer, true, true)
 	u.app.SetFocus(layer)
 }
+func (u *ui) showDetailContent(content tview.Primitive) {
+	u.detailPane.Clear()
+	u.detailContent = content
+	u.detailPane.AddItem(content, 0, 1, true)
+	u.app.SetFocus(content)
+}
+
+func (u *ui) restoreDetails() {
+	u.detailPane.Clear()
+	u.detailPane.AddItem(u.details, 0, 1, false)
+	u.detailContent = u.details
+	u.app.SetFocus(u.profilesList)
+}
+
 func (u *ui) closeOverlay() {
 	if u.overlay != "" {
 		u.pages.RemovePage(u.overlay)
 		u.overlay = ""
+	}
+	if u.detailContent != nil && u.detailContent != u.details {
+		u.restoreDetails()
+		return
 	}
 	u.app.SetFocus(u.profilesList)
 }
@@ -530,7 +556,7 @@ func (u *ui) logs(p config.Profile) {
 	view.SetText("正在读取日志…")
 	load := func() {
 		u.background("正在读取日志 · "+p.Name, func() func() {
-			logs, err := u.controller.Manager.Logs(p.ServiceName(), 500)
+			logs, err := u.controller.Manager.Logs(p.ServiceName(), 50)
 			return func() {
 				if err != nil {
 					view.SetText("读取日志失败: " + err.Error())
@@ -566,7 +592,7 @@ func (u *ui) logs(p config.Profile) {
 		}
 		return event
 	})
-	u.showOverlay("logs", layout)
+	u.showDetailContent(layout)
 	load()
 }
 
