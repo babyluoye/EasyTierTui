@@ -294,7 +294,12 @@ func TestThemeOverlaysRendered(t *testing.T) {
 					r.u.action("logs")
 				}
 			})
-			r.wait(t, overlay+" ready", func(f simulationFrame) bool { return f.overlay == overlay && !f.busy })
+			r.wait(t, overlay+" ready", func(f simulationFrame) bool {
+				if overlay == "logs" {
+					return f.overlay == "" && f.page == "main" && f.detailContent != r.u.details && !f.busy
+				}
+				return f.overlay == overlay && !f.busy
+			})
 			frame := themeTestSimulationFrame(t, r)
 			themeTestAssertLight(t, frame)
 			if overlay == "help" {
@@ -306,8 +311,13 @@ func TestThemeOverlaysRendered(t *testing.T) {
 			// test of child-to-parent keyboard dispatch.
 			var buttons []tview.Primitive
 			r.update(t, func() {
-				_, page := r.u.pages.GetFrontPage()
-				layout := page.(*modalLayer).Primitive.(*tview.Flex)
+				var layout *tview.Flex
+				if overlay == "logs" {
+					layout = r.u.detailContent.(*tview.Flex)
+				} else {
+					_, page := r.u.pages.GetFrontPage()
+					layout = page.(*modalLayer).Primitive.(*tview.Flex)
+				}
 				last := layout.GetItem(layout.GetItemCount() - 1)
 				if form, ok := last.(*tview.Form); ok {
 					for i := 0; i < form.GetButtonCount(); i++ {

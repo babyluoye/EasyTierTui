@@ -159,6 +159,17 @@ func profileEditor(profile config.Profile, editing bool, save func(config.Profil
 		case tcell.KeyEscape:
 			doCancel()
 			return nil
+		case tcell.KeyTab, tcell.KeyBacktab:
+			// Clicking read-only notes can focus their TextView. Re-enter
+			// the form instead of trapping keyboard navigation on that text.
+			if !form.HasFocus() {
+				index := 0
+				if event.Key() == tcell.KeyBacktab {
+					index = form.GetFormItemCount() + form.GetButtonCount() - 1
+				}
+				form.focusAt(index)
+				return nil
+			}
 		}
 		return event // Keep native Tab, Shift+Tab, Enter and text editing.
 	}

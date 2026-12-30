@@ -85,6 +85,8 @@ type simulationFrame struct {
 	count, index             int
 	actionCount, actionIndex int
 	focus                    tview.Primitive
+	detailContent            tview.Primitive
+	contentFocus             bool
 	draws                    int
 }
 
@@ -95,14 +97,16 @@ type simulationMouseEvent struct {
 }
 
 type runningSimulation struct {
-	u       *ui
-	screen  tcell.SimulationScreen
-	manager *simulationManager
-	store   *config.Store
-	done    chan struct{}
-	mouse   chan simulationMouseEvent
-	draws   int   // Only accessed on the UI event loop.
-	runErr  error // Written before done is closed; only read after receiving done.
+	u          *ui
+	screen     tcell.SimulationScreen
+	manager    *simulationManager
+	store      *config.Store
+	done       chan struct{}
+	mouse      chan simulationMouseEvent
+	keys       chan *tcell.EventKey
+	pendingKey *tcell.EventKey // Only accessed on the UI event loop.
+	draws      int             // Only accessed on the UI event loop.
+	runErr     error           // Written before done is closed; only read after receiving done.
 }
 
 const simulationTimeout = 5 * time.Second
@@ -129,11 +133,31 @@ func startSimulation(t *testing.T, width, height int, manager *simulationManager
 	sim := tcell.NewSimulationScreen("UTF-8")
 	u.app.SetScreen(sim) // SetScreen initializes the simulation (and resets its size).
 	sim.SetSize(width, height)
-	r := &runningSimulation{u: u, screen: sim, manager: manager, store: store, done: make(chan struct{}), mouse: make(chan simulationMouseEvent, 64)}
+	r := &runningSimulation{
+		u: u, screen: sim, manager: manager, store: store, done: make(chan struct{}),
+		mouse: make(chan simulationMouseEvent, 64), keys: make(chan *tcell.EventKey, 64),
+	}
+	// A post-draw acknowledgment proves both application capture and focused
+	// child dispatch have completed. A queued snapshot alone can overtake an
+	// unprocessed key; it must not make a no-op assertion pass prematurely.
+	inputCapture := u.app.GetInputCapture()
+	u.app.SetInputCapture(func(event *tcell.EventKey) *tcell.EventKey {
+		r.pendingKey = event
+		return inputCapture(event)
+	})
 	drawn := make(chan struct{}, 1)
 	polling := make(chan struct{}, 1)
 	u.app.SetAfterDrawFunc(func(tcell.Screen) {
 		r.draws++
+		if r.pendingKey != nil {
+			select {
+			// Drawing holds Application's mutex: acknowledge only; take the
+			// snapshot (which reads GetFocus) in a later queued update.
+			case r.keys <- r.pendingKey:
+			default:
+			}
+			r.pendingKey = nil
+		}
 		select {
 		case drawn <- struct{}{}:
 		default:
@@ -229,6 +253,7 @@ func (r *runningSimulation) frameOnLoop() simulationFrame {
 		profileFocus: u.profilesList.HasFocus(), detailsFocus: u.details.HasFocus(), actionsFocus: u.actions.HasFocus(),
 		busy: u.busy, count: u.profilesList.GetItemCount(), index: u.profilesList.GetCurrentItem(),
 		actionCount: u.actions.GetItemCount(), actionIndex: u.actions.GetCurrentItem(), focus: u.app.GetFocus(), draws: r.draws,
+		detailContent: u.detailContent, contentFocus: u.detailContent != nil && u.detailContent.HasFocus(),
 	}
 }
 
@@ -265,6 +290,40 @@ func (r *runningSimulation) wait(t *testing.T, description string, condition fun
 
 func (r *runningSimulation) key(key tcell.Key, ch rune) {
 	r.u.app.QueueEvent(tcell.NewEventKey(key, ch, tcell.ModNone))
+}
+
+// press waits for the actual key's draw, not merely an already-true wait
+// condition. Do not use it below the minimum terminal size: that draw path
+// deliberately bypasses AfterDraw. It also detects accidental q/quit handling
+// without attempting QueueUpdateDraw after the application has stopped.
+func (r *runningSimulation) press(t *testing.T, key tcell.Key, ch rune) simulationFrame {
+	t.Helper()
+	event := tcell.NewEventKey(key, ch, tcell.ModNone)
+	r.u.app.QueueEvent(event)
+	deadline := time.NewTimer(simulationTimeout)
+	defer deadline.Stop()
+	for {
+		select {
+		case observed := <-r.keys:
+			if observed == event {
+				return r.frame(t)
+			}
+		case <-r.done:
+			t.Fatalf("UI exited while processing keyboard input: %v", r.runErr)
+		case <-deadline.C:
+			t.Fatal("UI did not finish processing keyboard input")
+		}
+	}
+}
+
+func (r *runningSimulation) assertNoServiceActions(t *testing.T) {
+	t.Helper()
+	// Call only after an input acknowledgment/barrier. busy is set before
+	// spawning service work, so draining it prevents missing a late fake call.
+	r.wait(t, "background work drained before checking service calls", func(f simulationFrame) bool { return !f.busy })
+	if actions, _ := r.manager.calls(); len(actions) != 0 {
+		t.Fatalf("unexpected service actions: %v", actions)
+	}
 }
 
 func (r *runningSimulation) mouseEvent(t *testing.T, x, y int, buttons tcell.ButtonMask, want tview.MouseAction) simulationFrame {
@@ -410,8 +469,13 @@ func TestSimulationKeyboardProfileSelection(t *testing.T) {
 	r.wait(t, "Up selects alpha", func(f simulationFrame) bool {
 		return f.selected == "alpha" && strings.Contains(f.screen, "办公室网络")
 	})
-	r.key(tcell.KeyEnter, 0)
-	r.wait(t, "Enter focuses actions", func(f simulationFrame) bool { return f.actionsFocus })
+	r.press(t, tcell.KeyEnter, 0)
+	r.wait(t, "Enter starts the currently selected alpha profile", func(f simulationFrame) bool {
+		return !f.busy && f.selected == "alpha" && f.overlay == "" && strings.Contains(f.footer, "操作完成: start · alpha")
+	})
+	if actions, _ := r.manager.calls(); !reflect.DeepEqual(actions, []string{"start:easytier-tui-alpha"}) {
+		t.Fatalf("Enter dispatched actions = %v; want only start of alpha", actions)
+	}
 }
 
 func TestSimulationMouseProfileSelection(t *testing.T) {
@@ -431,6 +495,19 @@ func TestSimulationMouseProfileSelection(t *testing.T) {
 	// the very first frame after the click must match the selected profile.
 	if !strings.Contains(f.details, "third-network") || !strings.Contains(f.screen, "third-network") {
 		t.Fatalf("mouse selected charlie but details did not update immediately\n%s", f.screen)
+	}
+	if f.overlay != "" || f.page != "main" || !f.profileFocus {
+		t.Fatalf("selecting charlie opened an overlay or moved focus: page=%q overlay=%q", f.page, f.overlay)
+	}
+	r.assertNoServiceActions(t)
+	// Clicking must only select, but Enter must still start that new selection
+	// (not the profile that happened to be selected before the click).
+	r.press(t, tcell.KeyEnter, 0)
+	r.wait(t, "Enter starts mouse-selected charlie", func(f simulationFrame) bool {
+		return !f.busy && f.selected == "charlie" && strings.Contains(f.footer, "操作完成: start · charlie")
+	})
+	if actions, _ := r.manager.calls(); !reflect.DeepEqual(actions, []string{"start:easytier-tui-charlie"}) {
+		t.Fatalf("click then Enter dispatched actions = %v; want only start of charlie", actions)
 	}
 }
 
@@ -569,6 +646,239 @@ func TestSimulationBackgroundActionPreservesSelection(t *testing.T) {
 	}
 }
 
+// simulationGlobalShortcutRunes mirrors every rune handled by ui.input. Keep
+// q last so an accidental shortcut cannot hide earlier editing regressions.
+const simulationGlobalShortcutRunes = "nuecisxrld?q"
+
+type simulationEditor struct {
+	content           tview.Primitive
+	network, password *tview.InputField
+}
+
+func (r *runningSimulation) openEditor(t *testing.T, shortcut rune) simulationEditor {
+	t.Helper()
+	f := r.press(t, tcell.KeyRune, shortcut)
+	if f.overlay != "" || f.page != "main" || f.detailContent == r.u.details || !f.contentFocus {
+		t.Fatalf("editor did not open inline with focus: page=%q overlay=%q contentFocus=%v", f.page, f.overlay, f.contentFocus)
+	}
+	editor := simulationEditor{content: f.detailContent}
+	r.update(t, func() {
+		layout, ok := editor.content.(*tview.Flex)
+		if !ok || layout.GetItemCount() < 3 {
+			return
+		}
+		form, ok := layout.GetItem(layout.GetItemCount() - 3).(*profileEditorForm)
+		if ok && form.GetFormItemCount() >= 2 {
+			editor.network, _ = form.GetFormItem(0).(*tview.InputField)
+			editor.password, _ = form.GetFormItem(1).(*tview.InputField)
+		}
+	})
+	if editor.network == nil || editor.password == nil || f.focus != editor.network {
+		t.Fatal("inline editor is missing its fields or initial network-name focus")
+	}
+	return editor
+}
+
+func assertSimulationEditorFocus(t *testing.T, f simulationFrame, editor simulationEditor, want tview.Primitive) {
+	t.Helper()
+	if f.overlay != "" || f.page != "main" || f.detailContent != editor.content || !f.contentFocus || f.focus != want {
+		t.Fatalf("editor input opened an overlay, replaced the draft, or lost field focus: page=%q overlay=%q contentFocus=%v", f.page, f.overlay, f.contentFocus)
+	}
+}
+
+func (r *runningSimulation) replaceEditorText(t *testing.T, editor simulationEditor, field *tview.InputField, text string) {
+	t.Helper()
+	// Exercise real editing events even when replacing an existing profile's
+	// values; never bypass Application capture via SetText/InputHandler.
+	for _, key := range []tcell.Key{tcell.KeyHome, tcell.KeyCtrlK} {
+		assertSimulationEditorFocus(t, r.press(t, key, 0), editor, field)
+	}
+	for _, ch := range text {
+		assertSimulationEditorFocus(t, r.press(t, tcell.KeyRune, ch), editor, field)
+	}
+	r.assertNoServiceActions(t)
+}
+
+func (r *runningSimulation) assertEditorDraft(t *testing.T, editor simulationEditor, network, password string) {
+	t.Helper()
+	var same bool
+	r.update(t, func() {
+		// InputField.GetText has no strip-tags argument. In particular, never
+		// strip password markup or include its cleartext in a frame/diagnostic.
+		same = r.u.detailContent == editor.content && editor.network.GetText() == network && editor.password.GetText() == password
+	})
+	if !same {
+		t.Fatal("inline editor lost or changed an unsaved field")
+	}
+	f := r.frame(t)
+	if strings.Contains(f.screen, password) || strings.Contains(f.details, password) {
+		t.Fatal("editor or details exposed the unmasked network password")
+	}
+}
+
+func TestSimulationEditorGlobalShortcutTextAndSave(t *testing.T) {
+	for _, shortcut := range []rune{'n', 'e'} {
+		t.Run(string(shortcut), func(t *testing.T) {
+			r := startSimulation(t, 140, 40, &simulationManager{}, simulationProfiles()...)
+			before, err := r.store.Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			editor := r.openEditor(t, shortcut)
+			network := "网络 " + simulationGlobalShortcutRunes + " 2026"
+			password := " network-secret-qnicuxrld?s " + simulationGlobalShortcutRunes + " "
+			r.replaceEditorText(t, editor, editor.network, network)
+			assertSimulationEditorFocus(t, r.press(t, tcell.KeyTab, 0), editor, editor.password)
+			r.replaceEditorText(t, editor, editor.password, password)
+			assertSimulationEditorFocus(t, r.press(t, tcell.KeyBacktab, 0), editor, editor.network)
+			r.assertEditorDraft(t, editor, network, password)
+			assertSimulationEditorFocus(t, r.press(t, tcell.KeyTab, 0), editor, editor.password)
+			r.press(t, tcell.KeyCtrlS, 0)
+			wantCount := len(before)
+			if shortcut == 'n' {
+				wantCount++
+			}
+			f := r.wait(t, "Ctrl+S saves and restores inline details", func(f simulationFrame) bool {
+				return !f.busy && f.overlay == "" && f.page == "main" && f.detailContent == r.u.details && f.profileFocus &&
+					f.count == wantCount && strings.Contains(f.footer, "配置已保存") && strings.Contains(f.details, network)
+			})
+			after, err := r.store.Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(after) != wantCount {
+				t.Fatalf("saved profile count = %d; want %d", len(after), wantCount)
+			}
+			found := false
+			for _, p := range after {
+				if p.Name != f.selected {
+					continue
+				}
+				found = true
+				if p.NetworkName != network || p.NetworkSecret != password {
+					t.Fatal("Ctrl+S did not persist the exact network name and password (including spaces)")
+				}
+				if shortcut == 'e' {
+					want := before[0]
+					want.NetworkName, want.NetworkSecret, want.UpdatedAt = network, password, p.UpdatedAt
+					if !reflect.DeepEqual(p, want) {
+						t.Fatal("editing changed the profile identity or unrelated/hidden settings")
+					}
+				} else if !strings.HasPrefix(p.Name, "profile-") {
+					t.Fatal("new profile did not retain its generated name")
+				}
+			}
+			if !found {
+				t.Fatal("saved profile is not selected")
+			}
+			for _, original := range before {
+				if shortcut == 'e' && original.Name == "alpha" {
+					continue
+				}
+				unchanged := false
+				for _, p := range after {
+					unchanged = unchanged || reflect.DeepEqual(p, original)
+				}
+				if !unchanged {
+					t.Fatalf("saving changed unrelated profile %s", original.Name)
+				}
+			}
+			r.assertNoServiceActions(t)
+			// restoreDetails must also restore the global focus-ring entry.
+			if f := r.press(t, tcell.KeyTab, 0); !f.detailsFocus || f.contentFocus != f.detailsFocus {
+				t.Fatal("Tab after saving did not focus the restored details")
+			}
+		})
+	}
+}
+
+func TestSimulationEditorFocusAwayAndBackPreservesDraft(t *testing.T) {
+	for _, shortcut := range []rune{'n', 'e'} {
+		t.Run(string(shortcut), func(t *testing.T) {
+			r := startSimulation(t, 140, 40, &simulationManager{}, simulationProfiles()...)
+			editor := r.openEditor(t, shortcut)
+			network := "草稿 " + simulationGlobalShortcutRunes
+			password := " network-secret-qnicuxrld?s " + simulationGlobalShortcutRunes + " "
+			r.replaceEditorText(t, editor, editor.network, network)
+			assertSimulationEditorFocus(t, r.press(t, tcell.KeyTab, 0), editor, editor.password)
+			r.replaceEditorText(t, editor, editor.password, password)
+			var x, y int
+			r.update(t, func() { x, y, _, _ = r.u.profilesList.GetInnerRect() })
+			f := r.click(t, x+1, y+1) // Select bravo while leaving the draft open.
+			if !f.profileFocus || f.selected != "bravo" || f.detailContent != editor.content || f.overlay != "" {
+				t.Fatal("moving focus to another profile closed/replaced the inline draft")
+			}
+			r.assertNoServiceActions(t)
+			r.assertEditorDraft(t, editor, network, password)
+			// The global ring must now contain this editor, not hidden details.
+			f = r.press(t, tcell.KeyTab, 0)
+			if f.detailContent != editor.content || !f.contentFocus || f.detailsFocus || f.overlay != "" {
+				t.Fatal("Tab from profiles did not return focus to the current inline editor")
+			}
+			// Re-entering a form may restore its last field or focus the first;
+			// both must remain editable and keep the same draft.
+			switch f.focus {
+			case editor.network:
+				network += "z"
+			case editor.password:
+				password += "z"
+			default:
+				t.Fatal("returning to the editor did not focus an input field")
+			}
+			r.press(t, tcell.KeyEnd, 0)
+			assertSimulationEditorFocus(t, r.press(t, tcell.KeyRune, 'z'), editor, f.focus)
+			r.assertEditorDraft(t, editor, network, password)
+			r.press(t, tcell.KeyEscape, 0)
+			r.wait(t, "Escape restores bravo details after refocusing editor", func(f simulationFrame) bool {
+				return f.detailContent == r.u.details && f.profileFocus && f.selected == "bravo" && f.overlay == "" && strings.Contains(f.details, "branch-network")
+			})
+			r.assertNoServiceActions(t)
+		})
+	}
+}
+
+func TestSimulationEditorNotesReturnFocusToForm(t *testing.T) {
+	for _, shortcut := range []rune{'n', 'e'} {
+		t.Run(string(shortcut), func(t *testing.T) {
+			r := startSimulation(t, 140, 40, &simulationManager{}, simulationProfiles()...)
+			editor := r.openEditor(t, shortcut)
+			var notes []tview.Primitive
+			var lastButton *tview.Button
+			r.update(t, func() {
+				layout := editor.content.(*tview.Flex)
+				form := layout.GetItem(layout.GetItemCount() - 3).(*profileEditorForm)
+				lastButton = form.GetButton(form.GetButtonCount() - 1)
+				for i := 0; i < layout.GetItemCount(); i++ {
+					if note, ok := layout.GetItem(i).(*tview.TextView); ok {
+						notes = append(notes, note)
+					}
+				}
+			})
+			for i, note := range notes {
+				for _, key := range []tcell.Key{tcell.KeyTab, tcell.KeyBacktab} {
+					var x, y int
+					r.update(t, func() { x, y, _, _ = note.GetRect() })
+					// TextView takes focus on mouse-down. Observe that event,
+					// then release before the key; rapid releases may be
+					// classified as double-clicks rather than single clicks.
+					f := r.mouseEvent(t, x+1, y, tcell.Button1, tview.MouseLeftDown)
+					r.u.app.QueueEvent(tcell.NewEventMouse(x+1, y, tcell.ButtonNone, tcell.ModNone))
+					if f.focus != note {
+						t.Fatalf("click did not focus editor note %d", i)
+					}
+					want := tview.Primitive(editor.network)
+					if key == tcell.KeyBacktab {
+						want = lastButton
+					}
+					assertSimulationEditorFocus(t, r.press(t, key, 0), editor, want)
+				}
+			}
+			r.press(t, tcell.KeyEscape, 0)
+			r.assertNoServiceActions(t)
+		})
+	}
+}
+
 func TestSimulationEditorEscapeReturnsMain(t *testing.T) {
 	r := startSimulation(t, 140, 40, &simulationManager{}, simulationProfiles()...)
 	before, err := r.store.Load()
@@ -577,21 +887,31 @@ func TestSimulationEditorEscapeReturnsMain(t *testing.T) {
 	}
 	for _, shortcut := range []rune{'e', 'n'} {
 		t.Run(string(shortcut), func(t *testing.T) {
-			r.key(tcell.KeyRune, shortcut)
-			r.wait(t, "editor opens", func(f simulationFrame) bool { return f.overlay == "editor" && f.page == "editor" })
-			r.key(tcell.KeyEscape, 0)
+			editor := r.openEditor(t, shortcut)
+			network := "取消草稿 " + simulationGlobalShortcutRunes
+			password := " network-secret-qnicuxrld?s " + simulationGlobalShortcutRunes + " "
+			r.replaceEditorText(t, editor, editor.network, network)
+			assertSimulationEditorFocus(t, r.press(t, tcell.KeyTab, 0), editor, editor.password)
+			r.replaceEditorText(t, editor, editor.password, password)
+			assertSimulationEditorFocus(t, r.press(t, tcell.KeyBacktab, 0), editor, editor.network)
+			r.assertEditorDraft(t, editor, network, password)
+			r.press(t, tcell.KeyEscape, 0)
 			r.wait(t, "Escape closes editor and restores profile focus", func(f simulationFrame) bool {
-				return f.overlay == "" && f.page == "main" && f.profileFocus && strings.Contains(f.screen, "办公室网络")
+				return f.overlay == "" && f.page == "main" && f.detailContent == r.u.details && f.profileFocus && strings.Contains(f.screen, "办公室网络")
 			})
+			if f := r.press(t, tcell.KeyTab, 0); !f.detailsFocus {
+				t.Fatal("Tab after cancel did not focus the restored details")
+			}
+			if f := r.press(t, tcell.KeyBacktab, 0); !f.profileFocus {
+				t.Fatal("Shift+Tab after cancel did not return to profiles")
+			}
 		})
 	}
 	after, err := r.store.Load()
 	if err != nil || !reflect.DeepEqual(before, after) {
-		t.Fatalf("canceling editor changed profiles: err=%v before=%#v after=%#v", err, before, after)
+		t.Fatalf("canceling editor changed persisted profiles: err=%v", err)
 	}
-	if actions, _ := r.manager.calls(); len(actions) != 0 {
-		t.Fatalf("canceling editor dispatched service actions: %v", actions)
-	}
+	r.assertNoServiceActions(t)
 }
 
 func TestSimulationHelpEscape(t *testing.T) {
@@ -631,6 +951,16 @@ func TestSimulationSmallTerminal(t *testing.T) {
 	for _, size := range [][2]int{{40, 12}, {69, 24}, {70, 23}, {1, 1}} {
 		t.Run(fmt.Sprintf("%dx%d", size[0], size[1]), func(t *testing.T) {
 			r := startSimulation(t, 140, 40, &simulationManager{}, simulationProfiles()...)
+			before, err := r.store.Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			editor := r.openEditor(t, 'e')
+			network := "缩放草稿 " + simulationGlobalShortcutRunes
+			password := " network-secret-qnicuxrld?s " + simulationGlobalShortcutRunes + " "
+			r.replaceEditorText(t, editor, editor.network, network)
+			assertSimulationEditorFocus(t, r.press(t, tcell.KeyTab, 0), editor, editor.password)
+			r.replaceEditorText(t, editor, editor.password, password)
 			// The warning path intentionally bypasses AfterDraw. Start normally
 			// and resize on the event loop, then inspect the completed draw.
 			r.update(t, func() { r.screen.SetSize(size[0], size[1]) })
@@ -641,12 +971,32 @@ func TestSimulationSmallTerminal(t *testing.T) {
 			if strings.Contains(f.screen, "EasyTier TUI") {
 				t.Fatalf("main UI drawn over small-terminal warning\n%s", f.screen)
 			}
+			if f.detailContent != editor.content || f.focus != editor.password || f.overlay != "" {
+				t.Fatal("shrinking the terminal replaced the inline editor or lost field focus")
+			}
+			r.assertEditorDraft(t, editor, network, password)
 			// QueueUpdateDraw runs the real before-draw size check; no
 			// production hooks are replaced.
 			r.update(t, func() { r.screen.SetSize(140, 40) })
-			r.wait(t, "main page after terminal grows", func(f simulationFrame) bool {
-				return f.page == "main" && strings.Contains(f.screen, "EasyTier TUI")
+			f = r.wait(t, "main page and inline editor after terminal grows", func(f simulationFrame) bool {
+				return f.page == "main" && strings.Contains(f.screen, "EasyTier TUI") && f.detailContent == editor.content && f.contentFocus
 			})
+			assertSimulationEditorFocus(t, f, editor, editor.password)
+			r.assertEditorDraft(t, editor, network, password)
+			// Verify the preserved draft remains editable through the real
+			// application after resize, not just retained in detached widgets.
+			assertSimulationEditorFocus(t, r.press(t, tcell.KeyEnd, 0), editor, editor.password)
+			assertSimulationEditorFocus(t, r.press(t, tcell.KeyRune, 'z'), editor, editor.password)
+			r.assertEditorDraft(t, editor, network, password+"z")
+			r.press(t, tcell.KeyEscape, 0)
+			r.wait(t, "resized draft remains cancelable", func(f simulationFrame) bool {
+				return f.detailContent == r.u.details && f.profileFocus && f.overlay == ""
+			})
+			after, err := r.store.Load()
+			if err != nil || !reflect.DeepEqual(before, after) {
+				t.Fatalf("resizing/canceling editor changed persisted profiles: err=%v", err)
+			}
+			r.assertNoServiceActions(t)
 		})
 	}
 }

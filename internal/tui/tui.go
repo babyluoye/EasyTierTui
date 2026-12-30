@@ -28,6 +28,7 @@ type ui struct {
 	profilesList, actions   *tview.List
 	detailPane              *tview.Flex
 	detailContent           tview.Primitive
+	editor                  tview.Primitive
 	toolbar                 *tview.Flex
 	profiles                []config.Profile
 	states                  map[string]instanceState
@@ -109,7 +110,16 @@ func (u *ui) build() {
 	u.profilesList = lightList().ShowSecondaryText(false).SetHighlightFullLine(true)
 	u.profilesList.SetBorder(true).SetTitle(" 配置 ↑↓ / Enter 启动 ")
 	u.profilesList.SetChangedFunc(func(index int, _ string, _ string, _ rune) { u.showDetailsAt(index) })
-	u.profilesList.SetSelectedFunc(func(int, string, string, rune) { u.action("start") })
+	// Activation is keyboard-only: tview also invokes selected callbacks on
+	// mouse clicks, before updating the current item. Browsing must not start
+	// either the old selection or the clicked profile.
+	u.profilesList.SetInputCapture(func(event *tcell.EventKey) *tcell.EventKey {
+		if event.Key() == tcell.KeyEnter {
+			u.action("start")
+			return nil
+		}
+		return event
+	})
 	u.details = tview.NewTextView().SetDynamicColors(true).SetScrollable(true).SetWrap(true)
 	u.details.SetBorder(true).SetTitle(" 配置与服务详情 ")
 	u.actions = lightList().ShowSecondaryText(false).SetHighlightFullLine(true)
@@ -143,7 +153,7 @@ func (u *ui) build() {
 	u.detailContent = u.details
 	right := tview.NewFlex().SetDirection(tview.FlexRow).AddItem(u.detailPane, 0, 1, false).AddItem(u.actions, 9, 0, false)
 	body := tview.NewFlex().AddItem(u.profilesList, 25, 0, true).AddItem(right, 0, 1, false)
-	root := tview.NewFlex().SetDirection(tview.FlexRow).AddItem(u.toolbar, 1, 0, false).AddItem(body, 0, 1, true).AddItem(u.footer, 2, 0, false)
+	root := tview.NewFlex().SetDirection(tview.FlexRow).AddItem(u.header, 2, 0, false).AddItem(u.toolbar, 1, 0, false).AddItem(body, 0, 1, true).AddItem(u.footer, 2, 0, false)
 	u.pages.AddPage("main", root, true, true)
 	u.app.SetInputCapture(u.input)
 	u.app.SetMouseCapture(func(event *tcell.EventMouse, action tview.MouseAction) (*tcell.EventMouse, tview.MouseAction) {
@@ -169,6 +179,12 @@ func (u *ui) input(event *tcell.EventKey) *tcell.EventKey {
 		return nil
 	}
 	if u.overlay != "" {
+		return event
+	}
+	// Application capture runs before the focused field's handler. Let the
+	// editor own text, Tab/Shift+Tab, save and cancel while it has focus;
+	// otherwise ordinary letters can trigger destructive global shortcuts.
+	if u.editor != nil && u.editor.HasFocus() {
 		return event
 	}
 	switch event.Key() {
@@ -460,6 +476,7 @@ func (u *ui) edit(profile config.Profile, editing bool) {
 		return nil
 	}, u.closeOverlay)
 	u.showDetailContent(editor)
+	u.editor = editor
 }
 
 // modalLayer prevents unhandled mouse events (including clicks outside a
@@ -486,6 +503,14 @@ func (u *ui) showOverlay(name string, primitive tview.Primitive) {
 	u.app.SetFocus(layer)
 }
 func (u *ui) showDetailContent(content tview.Primitive) {
+	// Keep the global focus cycle tied to the visible pane, never to a
+	// detached details widget. Mouse users can leave the editor and Tab back.
+	for i, primitive := range u.focus {
+		if primitive == u.detailContent {
+			u.focus[i] = content
+		}
+	}
+	u.editor = nil
 	u.detailPane.Clear()
 	u.detailContent = content
 	u.detailPane.AddItem(content, 0, 1, true)
@@ -493,9 +518,7 @@ func (u *ui) showDetailContent(content tview.Primitive) {
 }
 
 func (u *ui) restoreDetails() {
-	u.detailPane.Clear()
-	u.detailPane.AddItem(u.details, 0, 1, false)
-	u.detailContent = u.details
+	u.showDetailContent(u.details)
 	u.app.SetFocus(u.profilesList)
 }
 
@@ -600,7 +623,7 @@ func (u *ui) help() {
 	text := `EasyTier TUI — 键盘 / 鼠标
 
 Tab / Shift+Tab   在列表、详情、操作和按钮间切换
-↑ ↓ / Enter      选择配置或操作 / 执行
+↑ ↓ / Enter      选择配置 / 启动当前配置或执行操作
 PgUp PgDn        滚动详情与日志；鼠标滚轮同样可用
 n / e / c / d    新建 / 编辑 / 复制 / 删除配置
 s / x / r        启动 / 停止 / 重启服务
@@ -616,6 +639,7 @@ q / Ctrl+C       退出界面，不停止运行中的服务
 复制会清空名称、IP、网卡、实例名和监听，请重新设置避免冲突。
 开机自启仅 systemd 后端支持，直接进程后端会返回明确错误。
 状态每 3 秒刷新；网络和服务操作在后台执行。
+鼠标单击配置只切换选择；启动请按 Enter、s 或点击启动操作。
 鼠标需终端支持；全部功能也可只用键盘完成。`
 	view := tview.NewTextView().SetText(text).SetScrollable(true)
 	view.SetBorder(true).SetTitle(" 帮助 · Esc 关闭 ")
