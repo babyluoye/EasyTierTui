@@ -69,7 +69,35 @@ curl -fsSL https://raw.githubusercontent.com/babyluoye/EasyTierTui/main/install-
 curl -fsSL https://raw.githubusercontent.com/babyluoye/EasyTierTui/main/install-latest.sh | ETT_INSTALL_DIR="$HOME/bin" bash
 ```
 
-运行前需要 `curl`、Python 3 和 `tar`。如果 `~/.local/bin` 尚未加入 PATH，安装后按脚本提示添加即可。
+运行前需要 Bash、`curl`、`jq`、`tar` 和常见系统工具。缺少依赖时脚本会明确提示，不会自动安装。例如，缺少 `jq` 时可自行运行 `sudo apt install jq`（Debian/Ubuntu）或 `brew install jq`（macOS）。如果 `~/.local/bin` 尚未加入 PATH，安装后按脚本提示添加即可。
+
+### GitHub 反向代理安装
+
+支持 `代理前缀/原始 URL` 形式的反向代理。通过 `--proxy` 指定前缀，安装脚本的 **Release API 查询和安装包下载** 都会使用该前缀：
+
+```bash
+curl -fsSL 'https://xx.xx-xxxx.com/https://raw.githubusercontent.com/babyluoye/EasyTierTui/main/install-latest.sh' \
+  | bash -s -- --proxy 'https://xx.xx-xxxx.com'
+```
+
+也可直接传入完整脚本地址，自动提取其中的代理前缀：
+
+```bash
+install_url='https://xx.xx-xxxx.com/https://raw.githubusercontent.com/babyluoye/EasyTierTui/main/install-latest.sh'
+curl -fsSL "$install_url" | bash -s -- --proxy "$install_url"
+```
+
+这里提取到的前缀为 `https://xx.xx-xxxx.com`。代理前缀可包含路径，末尾的 `/` 会自动移除。代理服务需要同时支持 GitHub API 和 Release 资产下载；请求失败不会静默回退到直连。
+
+也支持环境变量 `ETT_GITHUB_PROXY`：
+
+```bash
+curl -fsSL "$install_url" | ETT_GITHUB_PROXY='https://xx.xx-xxxx.com' bash
+```
+
+`--proxy` 优先于环境变量；传入 `--proxy ''` 可取消环境变量中的代理设置。未配置代理时保持原有直连方式。使用 `bash install-latest.sh --help` 查看参数说明。
+
+注意：`curl URL | bash` 本身不会把下载 URL 传给脚本，因此即使脚本通过代理下载，也需要显式传入代理前缀或完整地址。这些设置仅影响一键安装，不改变 TUI 内下载 EasyTier 的行为。
 
 ## 界面操作
 
@@ -152,6 +180,8 @@ $HOME/.config/easytier-tui/
 开发检查：
 
 ```bash
+bash -n install-latest.sh
+bash scripts/test-install-latest.sh
 go test ./...
 go test -race ./...
 go vet ./...
